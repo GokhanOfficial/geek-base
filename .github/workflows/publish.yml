@@ -1,56 +1,78 @@
 name: publish
 
-# Monthly rebuild (security updates), on Dockerfile changes, or manually.
+# Builds and publishes the multi-arch base image to Docker Hub.
+# - Push to main: publishes `latest` and `YYYY.MM`
+# - Pull request (including Dependabot): build-only verification, no push
+# - Monthly schedule: uncached rebuild to pick up Alpine and Python patch fixes
 on:
-  schedule:
-    - cron: "0 4 1 * *"   # 1st of every month, 04:00 UTC
   push:
     branches: [main]
-    paths: [Dockerfile, .github/workflows/publish.yml]
+    paths-ignore: ['**.md', '.github/dependabot.yml']
+  pull_request:
+  schedule:
+    - cron: "0 4 1 * *"   # 1st of every month, 04:00 UTC
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   IMAGE: gokhanofficial/geek-base
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
-            type=raw,value=latest
-            type=raw,value={{date 'YYYY.MM'}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value={{date 'YYYY.MM'}},enable={{is_default_branch}}
 
-      # arm64 is built under QEMU emulation (only apk/unpack work, so it stays fast).
-      - uses: docker/setup-qemu-action@v3
+      # Skip setup-qemu-action on the self-hosted prometheus runner (rootless Docker):
+      # a binfmt container there shadows host QEMU registration; emulation is
+      # already registered persistently on the host (gh-runners-binfmt.service).
+      - if: vars.RUNNER != 'prometheus'
+        uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
+        with:
+          name: ${{ vars.RUNNER == 'prometheus' && 'geek-base-buildx' || '' }}
+          keep-state: ${{ vars.RUNNER == 'prometheus' }}
+          cleanup: ${{ vars.RUNNER != 'prometheus' }}
+          driver-opts: |
+            memory=5g
+            memory-swap=5g
+            cpu-quota=200000
 
-      # Without the secrets (e.g. a fork) the image is built but not pushed.
-      - id: creds
-        run: echo "ok=${{ secrets.DOCKERHUB_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+      # Never push from pull requests or when credentials are absent (e.g. forks).
+      - id: push
+        run: echo "ok=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.DOCKERHUB_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
 
-      - if: steps.creds.outputs.ok == 'true'
-        uses: docker/login-action@v3
+      - if: steps.push.outputs.ok == 'true'
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           pull: true
-          push: ${{ steps.creds.outputs.ok == 'true' }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          push: ${{ steps.push.outputs.ok == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: ${{ vars.RUNNER == 'prometheus' && '' || 'type=gha,scope=geek-base' }}
+          cache-to: ${{ vars.RUNNER == 'prometheus' && '' || 'type=gha,mode=max,scope=geek-base' }}

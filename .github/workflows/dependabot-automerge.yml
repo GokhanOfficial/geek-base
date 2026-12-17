@@ -1,0 +1,41 @@
+name: dependabot-automerge
+
+# Auto-merges Dependabot PRs once all checks (including the publish build check)
+# succeed, then triggers publish.yml on main to build and push the updated image.
+# Major Docker updates are disabled in dependabot.yml; security PRs still go
+# through the same build check. Because merges made with GITHUB_TOKEN do not
+# trigger push workflows, publish.yml is dispatched explicitly.
+on:
+  workflow_run:
+    workflows: ["publish"]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+  checks: read
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr list -R "$REPO" --state open --head "$BRANCH" --json number,headRefOid,author \
+               --jq '.[] | select(.author.login == "app/dependabot" or .author.login == "dependabot[bot]") | select(.headRefOid == env.SHA) | .number' | head -1)
+          if [ -z "$pr" ]; then echo "No open up-to-date Dependabot PR found (may already be merged)."; exit 0; fi
+          remaining=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+                      --jq '[.check_runs[] | select(.name != "merge") | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')
+          if [ "$remaining" != "0" ]; then echo "$remaining check(s) still pending or failed; will retry on next completion."; exit 0; fi
+          gh pr merge "$pr" -R "$REPO" --squash --delete-branch
+          gh workflow run publish.yml -R "$REPO" --ref main
