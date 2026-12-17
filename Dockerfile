@@ -1,9 +1,9 @@
 # geek-base — shared Alpine runtime base for small Python media services.
 #
-# Contents: Python 3.12 (Alpine), ffmpeg/ffprobe, rclone, aria2, su-exec,
+# Contents: Python 3.13 (Alpine), ffmpeg/ffprobe, rclone, aria2, su-exec,
 # postgresql-client, tzdata, ca-certificates.
 #
-# Rebuilt monthly by GitHub Actions so Alpine security fixes and Python 3.12
+# Rebuilt monthly by GitHub Actions so Alpine security fixes and Python 3.13
 # patch releases are picked up. Tags: `latest` and `YYYY.MM`.
 FROM python:3.13-alpine3.24
 
