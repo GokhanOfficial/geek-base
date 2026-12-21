@@ -5,7 +5,7 @@
 #
 # Rebuilt monthly by GitHub Actions so Alpine security fixes and Python 3.13
 # patch releases are picked up. Tags: `latest` and `YYYY.MM`.
-FROM python:3.13-alpine3.24
+FROM python:3.15-alpine3.24
 
 RUN apk add --no-cache ca-certificates tzdata ffmpeg rclone aria2 su-exec postgresql-client \
     && ffmpeg -hide_banner -version | head -n 1 \
