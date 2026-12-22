@@ -1,0 +1,10 @@
+# Accepted findings for the CVE gate in .github/workflows/publish.yml.
+# Keep every entry scoped to one package, with the reason and an expiry date.
+vulnerabilities:
+  - id: CVE-2025-47273
+    purls:
+      - pkg:pypi/setuptools@70.3.0
+    expired_at: 2027-12-31
+    statement: >-
+      pip vendors only pkg_resources from setuptools 70.3.0. The vulnerable
+      setuptools.package_index module is not in the image.
