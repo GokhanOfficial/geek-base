@@ -1,9 +1,12 @@
 name: publish
 
-# Builds and publishes the multi-arch base image to Docker Hub.
-# - Push to main: publishes `latest` and `YYYY.MM`
-# - Pull request (including Dependabot): build-only verification, no push
-# - Monthly schedule: uncached rebuild to pick up Alpine and Python patch fixes
+# Builds, tests and publishes the multi-arch base image to Docker Hub.
+# - Push to main: publishes `3.13`, `latest` and the immutable `3.13-YYYYMMDD-<sha>`
+# - Pull request (including Dependabot): same build, smoke test and CVE scan, no push
+# - Monthly schedule: rebuild to pick up Alpine package fixes; opens an issue on failure
+#
+# The image is first pushed to a registry that lives only inside the job. The smoke test
+# and the CVE scan run against that digest, and exactly that digest is copied to Docker Hub.
 on:
   push:
     branches: [main]
@@ -22,57 +25,160 @@ concurrency:
 
 env:
   IMAGE: gokhanofficial/geek-base
+  PYTHON_SERIES: "3.13"   # must match the Dockerfile; the smoke test checks it
 
 jobs:
   build:
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    # Pull request code never runs on a self-hosted runner.
+    runs-on: ${{ github.event_name != 'pull_request' && vars.RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    env:
+      SELF_HOSTED: ${{ github.event_name != 'pull_request' && vars.RUNNER == 'prometheus' }}
+    services:
+      registry:
+        image: registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04
+        ports: ["5000"]   # random free host port
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=false
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value={{date 'YYYY.MM'}},enable={{is_default_branch}}
+            type=raw,priority=300,value=${{ env.PYTHON_SERIES }}-{{date 'YYYYMMDD'}}-{{sha}}
+            type=raw,priority=200,value=${{ env.PYTHON_SERIES }}
+            type=raw,priority=100,value=latest
 
       # Skip setup-qemu-action on the self-hosted prometheus runner (rootless Docker):
       # a binfmt container there shadows host QEMU registration; emulation is
       # already registered persistently on the host (gh-runners-binfmt.service).
-      - if: vars.RUNNER != 'prometheus'
-        uses: docker/setup-qemu-action@v4
+      - if: env.SELF_HOSTED != 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          name: ${{ vars.RUNNER == 'prometheus' && 'geek-base-buildx' || '' }}
-          keep-state: ${{ vars.RUNNER == 'prometheus' }}
-          cleanup: ${{ vars.RUNNER != 'prometheus' }}
+          name: ${{ env.SELF_HOSTED == 'true' && 'geek-base-buildx' || '' }}
+          keep-state: ${{ env.SELF_HOSTED == 'true' }}
+          cleanup: ${{ env.SELF_HOSTED != 'true' }}
+          # network=host lets BuildKit reach the job's registry on localhost.
           driver-opts: |
+            network=host
             memory=5g
             memory-swap=5g
             cpu-quota=200000
+
+      # Never cached: a cached apk layer would keep already fixed CVEs in the image.
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          no-cache: true
+          push: true
+          tags: localhost:${{ job.services.registry.ports['5000'] }}/geek-base:candidate
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: generator=docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+
+      - id: candidate
+        env:
+          PORT: ${{ job.services.registry.ports['5000'] }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "ref=localhost:$PORT/geek-base@$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test (amd64, arm64)
+        env:
+          REF: ${{ steps.candidate.outputs.ref }}
+        run: |
+          for platform in linux/amd64 linux/arm64; do
+            echo "::group::$platform"
+            docker run --rm --pull always --platform "$platform" --network none \
+              -e PYTHON_SERIES -v "$PWD/tests/smoke.sh:/smoke.sh:ro" "$REF" sh /smoke.sh
+            echo "::endgroup::"
+          done
+
+      # Fails on HIGH/CRITICAL findings that have a fix; exceptions live in .trivyignore.yaml.
+      - name: CVE scan (amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
+          TRIVY_IMAGE_SRC: remote
+        with:
+          image-ref: ${{ steps.candidate.outputs.ref }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+
+      - name: CVE scan (arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+          TRIVY_IMAGE_SRC: remote
+        with:
+          image-ref: ${{ steps.candidate.outputs.ref }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          skip-setup-trivy: true
 
       # Never push from pull requests or when credentials are absent (e.g. forks).
       - id: push
         run: echo "ok=${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.DOCKERHUB_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
 
-      - if: steps.push.outputs.ok == 'true'
-        uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Log in to Docker Hub
+        if: steps.push.outputs.ok == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3; do
+            if printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin; then exit 0; fi
+            echo "::warning::Docker Hub login attempt $attempt failed"
+            if [ "$attempt" != 3 ]; then sleep $((attempt * 20)); fi
+          done
+          exit 1
 
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          pull: true
-          no-cache: ${{ github.event_name == 'schedule' }}
-          push: ${{ steps.push.outputs.ok == 'true' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: ${{ vars.RUNNER == 'prometheus' && '' || 'type=gha,scope=geek-base' }}
-          cache-to: ${{ vars.RUNNER == 'prometheus' && '' || 'type=gha,mode=max,scope=geek-base' }}
+      - name: Publish the tested digest
+        if: steps.push.outputs.ok == 'true'
+        env:
+          REF: ${{ steps.candidate.outputs.ref }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: bash .github/scripts/publish.sh
+
+      - name: Log out of Docker Hub
+        if: always() && steps.push.outputs.ok == 'true'
+        run: docker logout
+
+  # Nobody watches unattended runs: the monthly schedule and the build that
+  # dependabot-automerge starts after a merge.
+  report-failure:
+    needs: build
+    if: failure() && (github.event_name == 'schedule' || github.triggering_actor == 'github-actions[bot]')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: Unattended image build failed
+          BODY: "The `${{ github.event_name }}` build failed, so Docker Hub may still serve the previous image: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -euo pipefail
+          # One open issue at a time; later failures are added as comments.
+          issue=$(gh issue list --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$BODY"
+          else
+            gh issue create --title "$TITLE" --body "$BODY"
+          fi

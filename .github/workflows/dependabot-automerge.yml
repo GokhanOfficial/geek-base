@@ -1,42 +1,96 @@
 name: dependabot-automerge
 
-# Ortak Dependabot otomatik birleştirme (2026-12-19). Bütün projelerde aynı dosya; yalnız
-# tetikleyen workflow, runner, OTOMATIK_TURLER ve IMAGE_WORKFLOW değişir.
+# Dependabot otomatik birleştirme. Ortak dosyanın (2026-12-19) bu repoya özel sürümü:
+# Docker güncellemelerinde commit mesajında "update-type:" satırı olmadığı için tür,
+# dependabot/fetch-metadata ile belirlenir.
+#   1. siniflandir (pull_request_target): türü bulur, commit'e "dependabot/update-type"
+#      durumu olarak yazar. fetch-metadata workflow_run olayında çalışmaz, PR olayı ister.
+#      PR kodu checkout edilmez ve çalıştırılmaz.
+#   2. dependabot-merge (workflow_run): publish bitince o commit'in türünü okuyup birleştirir.
 # Birleştirme koşulları (hepsi):
 #   - PR'ı dependabot[bot] açtı ve dal bu repoda (fork değil),
 #   - tetikleyen workflow başarılı ve commit'teki bütün kontroller yeşil,
-#   - commit meta verisindeki her güncelleme türü OTOMATIK_TURLER içinde (güvenlik PR'ları dahil),
+#   - her güncellemenin türü OTOMATIK_TURLER içinde (güvenlik PR'ları dahil),
 #   - birleştirme kontrol edilen commit'e kilitli (--match-head-commit).
-# Major ya da türü okunamayan PR'a bir kez yorum bırakılır, elle incelenir.
+# Diğer PR'lara bir kez yorum bırakılır, elle incelenir.
 # GITHUB_TOKEN ile yapılan birleştirme push tetiklemediği için image workflow'u elle başlatılır.
 on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
   workflow_run:
     workflows: ["publish"]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
-  actions: write
-  checks: read
+permissions: {}
 
 jobs:
+  siniflandir:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Türü commit'e yaz
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          META: ${{ steps.meta.outputs.updated-dependencies-json }}
+        run: |
+          set -euo pipefail
+          # Digest güncellemesi: diff'te "@sha256:..." dışında hiçbir şey değişmemiş olmalı.
+          yalniz_digest=$(gh api "repos/$REPO/compare/$BASE_SHA...$SHA" --jq '
+            def satirlar($isaret): [.files[].patch | split("\n")[] | select(startswith($isaret)) | .[1:]
+                                    | gsub("@sha256:[0-9a-f]{64}"; "@DIGEST")];
+            (.files | length) > 0 and all(.files[]; .status == "modified" and .patch != null)
+            and satirlar("-") == satirlar("+") and all(satirlar("+")[]; contains("@DIGEST"))')
+
+          # Docker etiketi X.Y.Z değilse (3.13-alpine3.24 gibi) fetch-metadata alpine sürümünü
+          # patch sanabilir; böyle bir etiket değişimi minor sayılır.
+          turler=$(jq -r --argjson yalniz_digest "$yalniz_digest" '
+            def tam: test("^v?[0-9]+\\.[0-9]+\\.[0-9]+");
+            map((.updateType // "" | ltrimstr("version-update:semver-")) as $tur
+                | if (.newVersion // "" | test("^sha256:[0-9a-f]{64}$")) then
+                    (if $yalniz_digest then "digest" else "okunamadı" end)
+                  elif $tur == "" then "okunamadı"
+                  elif $tur == "patch" and .packageEcosystem == "docker"
+                       and ((.prevVersion | tam) and (.newVersion | tam) | not) then "minor"
+                  else $tur end)
+            | unique | join(" ")' <<<"$META")
+          echo "Güncelleme türleri: $turler"
+          gh api "repos/$REPO/statuses/$SHA" -f state=success -f context=dependabot/update-type -f description="$turler" --silent
+
   dependabot-merge:
     if: >-
+      github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ${{ vars.RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
     steps:
       - env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           BASE: ${{ github.event.repository.default_branch }}
           SHA: ${{ github.event.workflow_run.head_sha }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
-          # Repoda test yok, yalnız image derlemesi bekleniyor: yalnız patch otomatik birleşir.
-          OTOMATIK_TURLER: "patch"
+          OTOMATIK_TURLER: "patch digest"
           IMAGE_WORKFLOW: "publish.yml"
         run: |
           set -euo pipefail
@@ -48,23 +102,34 @@ jobs:
                   --jq '[.check_runs[] | select(.name != "dependabot-merge") | select(.status != "completed" or (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral"))] | length')
           if [ "$kalan" != "0" ]; then echo "Bitmemiş veya başarısız $kalan kontrol var; sonraki tamamlanmada tekrar denenecek."; exit 0; fi
 
-          # Dependabot commit mesajına her bağımlılık için "update-type: version-update:semver-<tür>" yazar.
-          mesaj=$(gh api "repos/$REPO/commits/$SHA" --jq '.commit.message')
-          turler=$(printf '%s\n' "$mesaj" | grep -oE 'update-type: *version-update:semver-[a-z]+' | sed 's/.*semver-//' | sort -u | tr '\n' ' ' || true)
+          elle() {
+            local isaret='<!-- dependabot-automerge:elle -->' yorumlar
+            echo "Otomatik birleştirme atlandı: $1"
+            yorumlar=$(gh pr view "$pr" -R "$REPO" --json comments --jq '.comments[].body')
+            if ! grep -qF "$isaret" <<<"$yorumlar"; then
+              gh pr comment "$pr" -R "$REPO" --body "$isaret
+          Otomatik birleştirme atlandı: $1 Elle inceleyip birleştirin."
+            fi
+          }
+
+          # siniflandir işinin yazdığı en yeni durum; başkasının yazdığı durum sayılmaz.
+          turler=$(gh api "repos/$REPO/commits/$SHA/statuses?per_page=100" \
+                   --jq '[.[] | select(.context == "dependabot/update-type" and .creator.login == "github-actions[bot]")][0].description // ""')
           izinsiz=""
           for t in $turler; do
             case " $OTOMATIK_TURLER " in *" $t "*) ;; *) izinsiz="$izinsiz $t" ;; esac
           done
           echo "Güncelleme türleri: ${turler:-okunamadı} | otomatik: $OTOMATIK_TURLER"
           if [ -z "$turler" ] || [ -n "$izinsiz" ]; then
-            isaret='<!-- dependabot-automerge:elle -->'
-            yorumlar=$(gh pr view "$pr" -R "$REPO" --json comments --jq '.comments[].body')
-            if ! printf '%s\n' "$yorumlar" | grep -qF "$isaret"; then
-              gh pr comment "$pr" -R "$REPO" --body "$isaret
-          Otomatik birleştirme atlandı: güncelleme türü (${turler:-okunamadı}) bu repoda otomatik birleşenlerin ($OTOMATIK_TURLER) dışında. Elle inceleyip birleştirin."
-            fi
+            elle "güncelleme türü (${turler:-okunamadı}) bu repoda otomatik birleşenlerin ($OTOMATIK_TURLER) dışında."
             exit 0
           fi
 
-          gh pr merge "$pr" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA"
+          # GITHUB_TOKEN "workflows" izni alamaz; action güncellemelerini GitHub birleştirtmez.
+          if ! hata=$(gh pr merge "$pr" -R "$REPO" --squash --delete-branch --match-head-commit "$SHA" 2>&1); then
+            echo "$hata"
+            if ! grep -q 'without `workflows` permission' <<<"$hata"; then exit 1; fi
+            elle "workflow dosyası değiştiren PR'ları GITHUB_TOKEN birleştiremez."
+            exit 0
+          fi
           gh workflow run "$IMAGE_WORKFLOW" -R "$REPO" --ref "$BASE"
